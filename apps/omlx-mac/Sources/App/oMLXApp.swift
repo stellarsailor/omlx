@@ -51,8 +51,9 @@ struct OMLXApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .handlesExternalEvents(matching: ["main"])
-        // Follows AppView's frame: fixed width, height from 600 up.
-        .windowResizability(.contentSize)
+        // `.contentSize` makes SwiftUI mark the window `.fullScreenNone`; keep
+        // AppView's frame as the floor so AppKit can still enter full screen.
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button(String(localized: "app.command.close_window",
