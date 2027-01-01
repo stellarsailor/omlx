@@ -379,6 +379,46 @@ def get_server_state() -> ServerState:
     return _server_state
 
 
+def sync_default_model(
+    engine_pool: EnginePool | None = None,
+    settings_manager: object | None = None,
+) -> str | None:
+    """Re-resolve the default model from the pool and persisted settings."""
+    pool = engine_pool if engine_pool is not None else _server_state.engine_pool
+    manager = (
+        settings_manager
+        if settings_manager is not None
+        else _server_state.settings_manager
+    )
+    available_models = pool.get_model_ids() if pool is not None else []
+    settings_default = manager.get_default_model_id() if manager is not None else None
+    if available_models:
+        if settings_default and settings_default in available_models:
+            _server_state.default_model = settings_default
+        elif _server_state.default_model in available_models and not settings_default:
+            pass
+        else:
+            if settings_default:
+                logger.warning(
+                    f"Default model '{settings_default}' not found, using first model"
+                )
+            _server_state.default_model = available_models[0]
+    else:
+        _server_state.default_model = None
+    return _server_state.default_model
+
+
+async def _refresh_models_after_download() -> None:
+    if _server_state.engine_pool and _server_state.settings_manager:
+        pinned = _server_state.settings_manager.get_pinned_model_ids()
+        _server_state.engine_pool.discover_models(pinned_models=pinned)
+        _server_state.engine_pool.apply_settings_overrides(
+            _server_state.settings_manager
+        )
+        sync_default_model()
+        logger.info("Model pool refreshed after download completion")
+
+
 def get_engine_pool() -> EnginePool:
     """Get the engine pool, raising error if not initialized."""
     if _server_state.engine_pool is None:
@@ -2914,9 +2954,6 @@ def init_server(
     # Get pinned models from settings file only (managed via admin page)
     pinned_models = _server_state.settings_manager.get_pinned_model_ids()
 
-    # Get default model from settings file only (managed via admin page)
-    settings_default = _server_state.settings_manager.get_default_model_id()
-
     # Load default sampling values from global settings
     # Per-model settings will override these via get_sampling_params()
     if global_settings and global_settings.sampling:
@@ -3020,20 +3057,8 @@ def init_server(
         )
 
     # Set default model (from settings file, fallback to first model)
-    available_models = _server_state.engine_pool.get_model_ids()
-    if available_models:
-        if settings_default:
-            if settings_default in available_models:
-                _server_state.default_model = settings_default
-            else:
-                logger.warning(
-                    f"Default model '{settings_default}' not found, using first model"
-                )
-                _server_state.default_model = available_models[0]
-        else:
-            _server_state.default_model = available_models[0]
-    else:
-        _server_state.default_model = None
+    _server_state.default_model = None
+    sync_default_model()
 
     # Reset server metrics for fresh start (with all-time persistence)
     stats_path = base_path / "stats.json"
@@ -3070,15 +3095,6 @@ def init_server(
         if global_settings is not None
         else resolve_default_base_path()
     )
-
-    async def _refresh_models_after_download():
-        if _server_state.engine_pool and _server_state.settings_manager:
-            pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(pinned_models=pinned)
-            _server_state.engine_pool.apply_settings_overrides(
-                _server_state.settings_manager
-            )
-            logger.info("Model pool refreshed after download completion")
 
     _server_state.hf_downloader = HFDownloader(
         model_dir=dir_list[0],  # Downloads go to primary directory

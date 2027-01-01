@@ -1528,7 +1528,7 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from ..server import _server_state
+    from ..server import _server_state, sync_default_model
 
     if _server_state.engine_pool is None:
         return False, "Engine pool not initialized", InitialSettingsResult([], [])
@@ -1602,6 +1602,7 @@ async def _apply_model_dirs_runtime(
             settings_result = pool.apply_settings_overrides(
                 _server_state.settings_manager
             )
+        sync_default_model()
     except Exception as e:
         return False, f"Failed to discover models: {e}", settings_result
 
@@ -9349,6 +9350,9 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     )
     if settings_manager:
         engine_pool.apply_settings_overrides(settings_manager)
+    from ..server import sync_default_model
+
+    sync_default_model(engine_pool=engine_pool, settings_manager=settings_manager)
     logger.info("Model pool refreshed after deletion")
 
 

@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +14,11 @@ from fastapi.testclient import TestClient
 import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.routes as admin_routes
 from omlx.engine_pool import EnginePool
-from omlx.model_settings import InitialSettingsResult, ModelSettingsManager
+from omlx.model_settings import (
+    InitialSettingsResult,
+    ModelSettings,
+    ModelSettingsManager,
+)
 
 
 def _setup_mocks(
@@ -445,3 +450,90 @@ def test_global_settings_reports_initial_settings_pending(monkeypatch):
 
     assert result["settings_pending"] == ["model-a"]
     assert result["settings_error"] == "Permission denied"
+
+
+def _make_model_dir(base: Path, model_id: str) -> Path:
+    model = base / model_id
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1024)
+    return model
+
+
+class TestDefaultModelResync:
+    """Regression tests keeping default_model in sync after pool refreshes."""
+
+    def _real_state(self, tmp_path, monkeypatch):
+        settings_dir = tmp_path / "settings"
+        settings_dir.mkdir()
+        manager = ModelSettingsManager(settings_dir)
+        pool = EnginePool()
+        state = MagicMock()
+        state.engine_pool = pool
+        state.settings_manager = manager
+        state.default_model = None
+        monkeypatch.setattr(omlx.server, "_server_state", state)
+        for name in ("_hf_downloader", "_ms_downloader", "_oq_manager", "_hf_uploader"):
+            monkeypatch.setattr(admin_routes, name, None)
+        return state, pool, manager
+
+    def test_delete_default_model_resyncs_default(self, tmp_path, monkeypatch):
+        state, pool, manager = self._real_state(tmp_path, monkeypatch)
+        dir_a = tmp_path / "dir-a"
+        model_a = _make_model_dir(dir_a, "model-a")
+        model_b = _make_model_dir(dir_a, "model-b")
+        pool.discover_models([str(dir_a)], [])
+        state.default_model = "model-a"
+        monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: manager)
+        global_settings = MagicMock()
+        global_settings.get_effective_model_dirs.return_value = [str(dir_a)]
+
+        shutil.rmtree(model_a)
+        admin_routes._refresh_pool_after_delete("model-a", pool, global_settings)
+        assert state.default_model == "model-b"
+
+        shutil.rmtree(model_b)
+        admin_routes._refresh_pool_after_delete("model-b", pool, global_settings)
+        assert state.default_model is None
+
+    def test_apply_model_dirs_resyncs_default(self, tmp_path, monkeypatch):
+        state, pool, manager = self._real_state(tmp_path, monkeypatch)
+        dir_a = tmp_path / "dir-a"
+        dir_b = tmp_path / "dir-b"
+        empty = tmp_path / "empty"
+        _make_model_dir(dir_a, "model-a")
+        _make_model_dir(dir_b, "model-b")
+        _make_model_dir(dir_b, "model-c")
+        empty.mkdir()
+        pool.discover_models([str(dir_a)], [])
+        manager.set_settings("model-c", ModelSettings(is_default=True))
+        state.default_model = "model-a"
+
+        success, _, _ = asyncio.run(
+            admin_routes._apply_model_dirs_runtime([str(dir_b)], writable=False)
+        )
+        assert success is True
+        assert state.default_model == "model-c"
+
+        success, _, _ = asyncio.run(
+            admin_routes._apply_model_dirs_runtime([str(empty)], writable=False)
+        )
+        assert success is True
+        assert state.default_model is None
+
+    def test_download_refresh_sets_first_default_and_keeps_valid_unpinned(
+        self, tmp_path, monkeypatch
+    ):
+        state, pool, _ = self._real_state(tmp_path, monkeypatch)
+        dir_a = tmp_path / "dir-a"
+        dir_a.mkdir()
+        pool.discover_models([str(dir_a)], [])
+        assert state.default_model is None
+
+        _make_model_dir(dir_a, "model-b")
+        asyncio.run(omlx.server._refresh_models_after_download())
+        assert state.default_model == "model-b"
+
+        _make_model_dir(dir_a, "model-a")
+        asyncio.run(omlx.server._refresh_models_after_download())
+        assert state.default_model == "model-b"
