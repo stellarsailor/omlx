@@ -6,10 +6,12 @@ import json
 import logging
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import omlx.admin.routes as routes_module
 from omlx.admin.hf_downloader import (
     DownloadStatus,
     DownloadTask,
@@ -487,6 +489,231 @@ class TestMSDownloader:
         new_dir = tmp_path / "new_models"
         downloader.update_model_dir(str(new_dir))
         assert downloader.model_dir == new_dir
+
+    @pytest.mark.asyncio
+    async def test_cancel_download_for_dir_after_remove_awaits_worker(self, downloader):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def download(**kwargs):
+            started.set()
+            try:
+                if not release.wait(timeout=5.0):
+                    raise TimeoutError("Download was not released")
+            finally:
+                finished.set()
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=None),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=download,
+            ),
+        ):
+            try:
+                task = await downloader.start_download("owner/model")
+                await _wait_for(started.is_set)
+                target = downloader.model_dir / "owner" / "model"
+
+                assert await downloader.cancel_download(task.task_id) is True
+                assert downloader.remove_task(task.task_id) is True
+
+                cancel_task = asyncio.create_task(
+                    downloader.cancel_download_for_dir(target)
+                )
+                done, _ = await asyncio.wait({cancel_task}, timeout=0.05)
+                assert not done
+
+                release.set()
+                await asyncio.wait_for(cancel_task, timeout=5)
+                assert finished.is_set()
+            finally:
+                release.set()
+                await downloader.shutdown()
+                if started.is_set():
+                    await _wait_for(finished.is_set)
+
+    @pytest.mark.asyncio
+    async def test_cancel_download_for_dir_after_update_model_dir(
+        self, downloader, tmp_path
+    ):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def download(**kwargs):
+            started.set()
+            try:
+                if not release.wait(timeout=5.0):
+                    raise TimeoutError("Download was not released")
+            finally:
+                finished.set()
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=None),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=download,
+            ),
+        ):
+            try:
+                await downloader.start_download("owner/model")
+                await _wait_for(started.is_set)
+                old_target = downloader.model_dir / "owner" / "model"
+
+                downloader.update_model_dir(str(tmp_path / "new_models"))
+
+                cancel_task = asyncio.create_task(
+                    downloader.cancel_download_for_dir(old_target)
+                )
+                done, _ = await asyncio.wait({cancel_task}, timeout=0.05)
+                assert not done
+
+                release.set()
+                await asyncio.wait_for(cancel_task, timeout=5)
+                assert finished.is_set()
+            finally:
+                release.set()
+                await downloader.shutdown()
+                if started.is_set():
+                    await _wait_for(finished.is_set)
+
+    @pytest.mark.asyncio
+    async def test_delete_model_waits_for_running_ms_download(
+        self, downloader, monkeypatch
+    ):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        target = downloader.model_dir / "owner" / "model"
+
+        def download(**kwargs):
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "config.json").write_text(
+                '{"architectures": ["Qwen2ForCausalLM"]}'
+            )
+            started.set()
+            try:
+                if not release.wait(timeout=5.0):
+                    raise TimeoutError("Download was not released")
+            finally:
+                finished.set()
+
+        mock_settings = MagicMock()
+        mock_settings.get_effective_model_dirs.return_value = [downloader.model_dir]
+        mock_pool = MagicMock()
+        mock_pool.get_entry.return_value = None
+        mock_pool.get_loaded_model_ids.return_value = []
+        mock_pool._entries = {}
+        mock_pool.discover_models = MagicMock()
+        mock_settings_mgr = MagicMock()
+        mock_settings_mgr.get_pinned_model_ids.return_value = []
+
+        monkeypatch.setattr(
+            routes_module, "_get_global_settings", lambda: mock_settings
+        )
+        monkeypatch.setattr(routes_module, "_get_engine_pool", lambda: mock_pool)
+        monkeypatch.setattr(
+            routes_module, "_get_settings_manager", lambda: mock_settings_mgr
+        )
+        monkeypatch.setattr(routes_module, "_hf_downloader", None)
+        monkeypatch.setattr(routes_module, "_ms_downloader", downloader)
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=None),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=download,
+            ),
+        ):
+            try:
+                await downloader.start_download("owner/model")
+                await _wait_for(started.is_set)
+
+                delete_task = asyncio.create_task(
+                    routes_module.delete_hf_model(model_name="model", is_admin=True)
+                )
+                done, _ = await asyncio.wait({delete_task}, timeout=0.05)
+                assert not done
+                assert target.exists()
+
+                release.set()
+                result = await asyncio.wait_for(delete_task, timeout=5)
+                assert result["success"] is True
+                assert finished.is_set()
+                assert not target.exists()
+            finally:
+                release.set()
+                await downloader.shutdown()
+                if started.is_set():
+                    await _wait_for(finished.is_set)
+
+    @pytest.mark.asyncio
+    async def test_delete_gguf_model_waits_for_running_ms_download(
+        self, downloader, monkeypatch
+    ):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        target = downloader.model_dir / "owner" / "model"
+        gguf_file = target / "model-Q4_K_M.gguf"
+
+        def download(**kwargs):
+            target.mkdir(parents=True, exist_ok=True)
+            gguf_file.write_bytes(b"GGUF")
+            started.set()
+            try:
+                if not release.wait(timeout=5.0):
+                    raise TimeoutError("Download was not released")
+            finally:
+                finished.set()
+
+        mock_pool = MagicMock()
+        mock_pool.get_loaded_model_ids.return_value = []
+        entry = SimpleNamespace(
+            model_id="owner/model-Q4_K_M",
+            model_path=str(target / ".virtual"),
+            source_path=str(gguf_file),
+            source_type="local",
+        )
+
+        monkeypatch.setattr(routes_module, "_hf_downloader", None)
+        monkeypatch.setattr(routes_module, "_ms_downloader", downloader)
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=None),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=download,
+            ),
+        ):
+            try:
+                await downloader.start_download("owner/model")
+                await _wait_for(started.is_set)
+
+                delete_task = asyncio.create_task(
+                    routes_module._delete_gguf_model(
+                        entry, [downloader.model_dir], mock_pool
+                    )
+                )
+                done, _ = await asyncio.wait({delete_task}, timeout=0.05)
+                assert not done
+                assert gguf_file.exists()
+
+                release.set()
+                await asyncio.wait_for(delete_task, timeout=5)
+                assert finished.is_set()
+                assert not target.exists()
+            finally:
+                release.set()
+                await downloader.shutdown()
+                if started.is_set():
+                    await _wait_for(finished.is_set)
 
     # --- Shutdown ---
 

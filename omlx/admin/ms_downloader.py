@@ -709,6 +709,7 @@ class MSDownloader(_QueuePersistenceMixin):
         self._progress_tasks: dict[str, asyncio.Task] = {}
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
+        self._active_targets: dict[str, Path] = {}
         self._init_queue(tasks_file)
         self._download_sem = asyncio.Semaphore(1)
 
@@ -811,6 +812,21 @@ class MSDownloader(_QueuePersistenceMixin):
 
         logger.info(f"MS Download cancelled: {task.repo_id} (task_id={task_id})")
         return True
+
+    async def cancel_download_for_dir(self, target_dir: Path) -> None:
+        """Cancel the download writing into ``target_dir`` and wait for it."""
+        resolved = Path(target_dir).resolve()
+        for task_id, active in list(self._active_tasks.items()):
+            active_dir = self._active_targets.get(task_id)
+            if active_dir is None:
+                task = self._tasks.get(task_id)
+                if task is None:
+                    continue
+                active_dir = (self._model_dir / task.repo_id).resolve()
+            if active_dir != resolved:
+                continue
+            await self.cancel_download(task_id)
+            await asyncio.gather(active, return_exceptions=True)
 
     def remove_task(self, task_id: str) -> bool:
         """Remove a completed, failed, or cancelled task from the list.
@@ -921,6 +937,7 @@ class MSDownloader(_QueuePersistenceMixin):
                 # (LMStudio, huggingface-cli) and avoid duplicate downloads
                 # when sharing a model directory.
                 target_dir = self._model_dir / task.repo_id
+                self._active_targets[task_id] = target_dir.resolve()
 
                 # Get total file size for progress estimation
                 try:
@@ -1060,6 +1077,7 @@ class MSDownloader(_QueuePersistenceMixin):
 
             # Remove from active tasks
             self._active_tasks.pop(task_id, None)
+            self._active_targets.pop(task_id, None)
 
             self._persist()
 

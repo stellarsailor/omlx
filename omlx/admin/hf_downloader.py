@@ -1781,6 +1781,7 @@ class HFDownloader(_QueuePersistenceMixin):
         self._progress_tasks: dict[str, asyncio.Task] = {}
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
+        self._active_targets: dict[str, tuple[Path, list[str] | None]] = {}
         self._init_queue(tasks_file)
         self._stalled: dict[str, _DownloadStalledError] = {}
         self._fallback_processes: dict[str, asyncio.subprocess.Process] = {}
@@ -1959,12 +1960,21 @@ class HFDownloader(_QueuePersistenceMixin):
         """
         resolved = Path(target_dir).resolve()
         for task_id, active in list(self._active_tasks.items()):
-            task = self._tasks.get(task_id)
-            if task is None or (self._model_dir / task.repo_id).resolve() != resolved:
-                continue
-            if files is not None and task.files is not None:
-                if not set(task.files) & set(files):
+            active_entry = self._active_targets.get(task_id)
+            if active_entry is None:
+                task = self._tasks.get(task_id)
+                if task is None:
                     continue
+                active_entry = (self._model_dir / task.repo_id).resolve(), task.files
+            active_dir, task_files = active_entry
+            if active_dir != resolved:
+                continue
+            if (
+                files is not None
+                and task_files is not None
+                and not (set(task_files) & set(files))
+            ):
+                continue
             await self.cancel_download(task_id)
             await asyncio.gather(active, return_exceptions=True)
 
@@ -1985,7 +1995,8 @@ class HFDownloader(_QueuePersistenceMixin):
             return False
 
         del self._tasks[task_id]
-        self._cancelled.discard(task_id)
+        if task_id not in self._active_tasks:
+            self._cancelled.discard(task_id)
         self._persist()
         return True
 
@@ -2026,7 +2037,8 @@ class HFDownloader(_QueuePersistenceMixin):
             repo_id, hf_token or old_task.token, files=old_task.files
         )
         del self._tasks[task_id]
-        self._cancelled.discard(task_id)
+        if task_id not in self._active_tasks:
+            self._cancelled.discard(task_id)
         new_task.retry_count = old_retry_count + 1
         self._persist()
         return new_task
@@ -2084,6 +2096,7 @@ class HFDownloader(_QueuePersistenceMixin):
         thread while polling the target directory for progress updates.
         """
         task = self._tasks[task_id]
+        target_dir: Path | None = None
 
         try:
             async with self._download_sem:
@@ -2097,12 +2110,17 @@ class HFDownloader(_QueuePersistenceMixin):
                 # Preserve {owner}/{model} layout to match other tools
                 # (LMStudio, huggingface-cli) and avoid duplicate downloads
                 # when sharing a model directory.
-                target_dir = self._model_dir / task.repo_id
+                model_dir = self._model_dir
+                target_dir = model_dir / task.repo_id
+                self._active_targets[task_id] = (target_dir.resolve(), task.files)
 
                 # Hub never resumes leftover temp files; they only inflate progress.
                 try:
                     await asyncio.to_thread(
-                        self._cleanup_partial, task, orphans_only=True
+                        self._cleanup_partial,
+                        task,
+                        orphans_only=True,
+                        target_dir=target_dir,
                     )
                 except Exception as e:  # noqa: BLE001 - progress only
                     logger.warning(
@@ -2218,10 +2236,10 @@ class HFDownloader(_QueuePersistenceMixin):
                         f"Dry run failed for {task.repo_id}: {e}. {detail}"
                     )
 
-                free = await asyncio.to_thread(_free_disk_bytes, self._model_dir)
+                free = await asyncio.to_thread(_free_disk_bytes, model_dir)
                 if free and needed > free:
                     raise RuntimeError(
-                        f"Not enough free space in {self._model_dir}: the download "
+                        f"Not enough free space in {model_dir}: the download "
                         f"needs {_format_model_size(needed)}, "
                         f"{_format_model_size(free)} free."
                     )
@@ -2342,7 +2360,7 @@ class HFDownloader(_QueuePersistenceMixin):
             ):
                 task.status = DownloadStatus.CANCELLED
             try:
-                self._cleanup_partial(task)
+                self._cleanup_partial(task, target_dir=target_dir)
             except Exception as e:
                 logger.error(
                     f"Failed to clean up cancelled download {task.repo_id}: {e}"
@@ -2373,7 +2391,9 @@ class HFDownloader(_QueuePersistenceMixin):
                 logger.error(f"Download failed for {task.repo_id}: {e}")
                 # A killed HTTP fallback child skips hub's own temp file cleanup.
                 try:
-                    self._cleanup_partial(task, orphans_only=True)
+                    self._cleanup_partial(
+                        task, orphans_only=True, target_dir=target_dir
+                    )
                 except Exception as cleanup_error:
                     logger.error(
                         f"Failed to clean up failed download {task.repo_id}: "
@@ -2388,6 +2408,8 @@ class HFDownloader(_QueuePersistenceMixin):
 
             # Remove from active tasks
             self._active_tasks.pop(task_id, None)
+            self._cancelled.discard(task_id)
+            self._active_targets.pop(task_id, None)
 
             self._persist()
 
@@ -2616,7 +2638,11 @@ class HFDownloader(_QueuePersistenceMixin):
         return total
 
     def _cleanup_partial(
-        self, task: DownloadTask, *, orphans_only: bool = False
+        self,
+        task: DownloadTask,
+        *,
+        orphans_only: bool = False,
+        target_dir: Path | None = None,
     ) -> None:
         """Remove hub's partial files and keep finished files for resume.
 
@@ -2624,7 +2650,10 @@ class HFDownloader(_QueuePersistenceMixin):
         With ``orphans_only``, files stay while any hub lock here is held.
         """
         staging_dir = (
-            self._model_dir / task.repo_id / ".cache" / "huggingface" / "download"
+            (target_dir if target_dir is not None else self._model_dir / task.repo_id)
+            / ".cache"
+            / "huggingface"
+            / "download"
         )
         if not staging_dir.is_dir():
             return
