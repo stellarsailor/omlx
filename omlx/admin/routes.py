@@ -9292,6 +9292,8 @@ async def delete_hf_model(
     # A download still writing here would recreate the tree.
     if _hf_downloader is not None:
         await _hf_downloader.cancel_download_for_dir(model_path)
+    if _ms_downloader is not None:
+        await _ms_downloader.cancel_download_for_dir(model_path)
 
     # Unload model if loaded
     if engine_pool is not None:
@@ -9417,6 +9419,8 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
                 else None
             ),
         )
+    if _ms_downloader is not None and not hf_cache:
+        await _ms_downloader.cancel_download_for_dir(folder)
     if entry.model_id in engine_pool.get_loaded_model_ids():
         try:
             await engine_pool._unload_engine(entry.model_id)

@@ -806,6 +806,152 @@ class TestHFDownloader:
         downloader.update_model_dir(str(new_dir))
         assert downloader.model_dir == new_dir
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["remove", "retry"])
+    async def test_remove_or_retry_after_cancel_still_aborts_running_writer(
+        self, downloader, action
+    ):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        events: list[str] = []
+
+        def fake_snapshot_download(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            if events:
+                events.append("retry")
+                return []
+            bar = kwargs["tqdm_class"](total=100)
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+            try:
+                bar.update(10)
+            except _DownloadCancelled:
+                events.append("aborted")
+                raise
+            events.append("finished")
+            return []
+
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot_download,
+            ),
+            patch("omlx.admin.hf_downloader._REAP_INTERVAL", 0.01),
+        ):
+            mock_api = MagicMock()
+            mock_info = MagicMock()
+            mock_info.siblings = []
+            mock_api.model_info.return_value = mock_info
+            mock_api_cls.return_value = mock_api
+
+            try:
+                task = await downloader.start_download("owner/model")
+                await asyncio.wait_for(started.wait(), timeout=5)
+
+                assert await downloader.cancel_download(task.task_id) is True
+                if action == "remove":
+                    assert downloader.remove_task(task.task_id) is True
+                    release.set()
+                    await _wait_for_downloads(downloader)
+                    assert events == ["aborted"]
+                    assert downloader.get_tasks() == []
+                else:
+                    new_task = await downloader.retry_download(task.task_id)
+                    assert new_task.task_id != task.task_id
+                    assert new_task.status == DownloadStatus.PENDING
+                    assert events == []
+                    release.set()
+                    await _wait_for_downloads(downloader)
+                    assert events == ["aborted", "retry"]
+                    assert new_task.status == DownloadStatus.COMPLETED
+            finally:
+                release.set()
+                await downloader.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_cancel_remove_then_cancel_for_dir_awaits_worker(
+        self, downloader, blocked_worker
+    ):
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=blocked_worker.call,
+            ),
+            patch("omlx.admin.hf_downloader._REAP_INTERVAL", 0.01),
+        ):
+            mock_api = MagicMock()
+            mock_info = MagicMock()
+            mock_info.siblings = []
+            mock_api.model_info.return_value = mock_info
+            mock_api_cls.return_value = mock_api
+
+            try:
+                task = await downloader.start_download("owner/model")
+                await asyncio.wait_for(blocked_worker.started.wait(), timeout=5)
+                target = downloader.model_dir / "owner" / "model"
+
+                assert await downloader.cancel_download(task.task_id) is True
+                assert downloader.remove_task(task.task_id) is True
+
+                cancel_task = asyncio.create_task(
+                    downloader.cancel_download_for_dir(target)
+                )
+                done, _ = await asyncio.wait({cancel_task}, timeout=0.05)
+                assert not done
+
+                blocked_worker.release.set()
+                await asyncio.wait_for(cancel_task, timeout=5)
+            finally:
+                await downloader.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_update_model_dir_then_cancel_cleans_old_dir_partials(
+        self, downloader, blocked_worker, tmp_path
+    ):
+        target = downloader.model_dir / "owner" / "model"
+        staging = target / ".cache" / "huggingface" / "download"
+        staging.mkdir(parents=True)
+
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=blocked_worker.call,
+            ),
+            patch("omlx.admin.hf_downloader._REAP_INTERVAL", 0.01),
+        ):
+            mock_api = MagicMock()
+            mock_info = MagicMock()
+            mock_info.siblings = []
+            mock_api.model_info.return_value = mock_info
+            mock_api_cls.return_value = mock_api
+
+            try:
+                await downloader.start_download("owner/model")
+                await asyncio.wait_for(blocked_worker.started.wait(), timeout=5)
+
+                partial = staging / "model.safetensors.abc.incomplete"
+                partial.write_bytes(b"partial")
+
+                downloader.update_model_dir(str(tmp_path / "new_models"))
+
+                cancel_task = asyncio.create_task(
+                    downloader.cancel_download_for_dir(target)
+                )
+                done, _ = await asyncio.wait({cancel_task}, timeout=0.05)
+                assert not done
+
+                blocked_worker.release.set()
+                await asyncio.wait_for(cancel_task, timeout=5)
+
+                assert not partial.exists()
+            finally:
+                await downloader.shutdown()
+
     # --- Shutdown ---
 
     @pytest.mark.asyncio
